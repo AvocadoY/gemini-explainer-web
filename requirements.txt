@@ -1,0 +1,5 @@
+python-pptx
+google-genai
+flask
+requests
+pytest
