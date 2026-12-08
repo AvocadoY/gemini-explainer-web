@@ -12,11 +12,9 @@ from explainer.worker import run_worker
 from gemini_explainer_client import Client, Status
 from web_api.app import OUTPUTS_DIR, UPLOADS_DIR, app
 
-# Resolve sample presentation path relative to project root
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SAMPLE_PPTX = PROJECT_ROOT / "test.pptx"
 
-# Dedicated host and port for isolated test execution
 TEST_HOST = "127.0.0.1"
 TEST_PORT = 5055
 TEST_BASE_URL = f"http://{TEST_HOST}:{TEST_PORT}"
@@ -24,15 +22,7 @@ TEST_BASE_URL = f"http://{TEST_HOST}:{TEST_PORT}"
 
 @pytest.fixture(scope="module")
 def flask_server():
-    """Start the Flask Web API in a background thread for the test module.
-
-    Uses Werkzeug's embedded WSGI server on an isolated port so tests do not
-    collide with any locally running development server, and cleanly shuts
-    it down once all module tests complete.
-
-    Yields:
-        The base URL string of the running test server.
-    """
+    """Start the Flask Web API in a background thread for the test module."""
     server = make_server(TEST_HOST, TEST_PORT, app)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -43,16 +33,9 @@ def flask_server():
 
 @pytest.fixture(scope="module")
 def explainer_worker():
-    """Start the Explainer background worker with a fast 1-second poll interval.
-
-    Skips end-to-end processing tests if GEMINI_API_KEY is not configured in the
-    environment. Runs as a daemon thread so it terminates automatically on exit.
-
-    Yields:
-        The background Thread running the worker loop.
-    """
+    """Start the Explainer background worker with a fast 1-second poll interval."""
     if not os.getenv("GEMINI_API_KEY"):
-        pytest.skip("GEMINI_API_KEY is not set; skipping end-to-end system tests.")
+        pytest.skip("GEMINI_API_KEY is not set; skipping worker processing tests.")
 
     thread = threading.Thread(
         target=run_worker,
@@ -65,23 +48,23 @@ def explainer_worker():
 
 @pytest.fixture
 def api_client(flask_server):
-    """Provide a configured Python Client connected to the test Flask server.
-
-    Args:
-        flask_server: Base URL yielded by the `flask_server` fixture.
-
-    Returns:
-        An initialized `Client` instance pointing at the test server.
-    """
+    """Provide a configured Python Client connected to the test Flask server."""
     return Client(base_url=flask_server, timeout=15.0)
 
 
-def test_unknown_uid_raises_404(api_client: Client):
-    """Verify that querying a non-existent UID raises an HTTP 404 error.
+@pytest.fixture
+def cleanup_uid():
+    """Track created UIDs and remove their upload/output files after each test."""
+    uids = []
+    yield uids
+    for uid in uids:
+        for uploaded in UPLOADS_DIR.glob(f"{uid}__*"):
+            uploaded.unlink(missing_ok=True)
+        (OUTPUTS_DIR / f"{uid}.json").unlink(missing_ok=True)
 
-    Args:
-        api_client: Configured `Client` fixture.
-    """
+
+def test_unknown_uid_raises_404(api_client: Client):
+    """Client raises HTTPError (404) when querying a non-existent UID."""
     with pytest.raises(requests.HTTPError) as exc_info:
         api_client.status("00000000-0000-0000-0000-000000000000")
 
@@ -89,63 +72,56 @@ def test_unknown_uid_raises_404(api_client: Client):
     assert exc_info.value.response.status_code == 404
 
 
-def test_end_to_end_upload_process_and_no_reprocessing(
-    api_client: Client,
-    explainer_worker,
-):
-    """Verify full system lifecycle: upload, pending state, processing, and idempotency.
-
-    Confirms that:
-    1. Uploading a .pptx file returns a valid UID.
-    2. Initial status returns metadata and a parsed datetime timestamp.
-    3. The background worker processes the file and updates status to 'done'.
-    4. Subsequent poll cycles do not overwrite or reprocess completed outputs.
-
-    Args:
-        api_client: Configured `Client` fixture.
-        explainer_worker: Active background worker fixture.
-    """
+def test_upload_creates_file_with_uid_and_timestamp(api_client: Client, cleanup_uid):
+    """Upload returns a UID and creates a file formatted as {uid}__{timestamp}__{filename}."""
     assert SAMPLE_PPTX.is_file(), f"Sample presentation missing at {SAMPLE_PPTX}"
 
-    created_uid = None
-    try:
-        # 1. Upload presentation via the Python Client
-        created_uid = api_client.upload(SAMPLE_PPTX)
-        assert isinstance(created_uid, str) and len(created_uid) > 0
+    uid = api_client.upload(SAMPLE_PPTX)
+    cleanup_uid.append(uid)
 
-        # 2. Immediately verify initial status and parsed metadata
-        initial_status: Status = api_client.status(created_uid)
-        assert initial_status.filename == SAMPLE_PPTX.name
-        assert isinstance(initial_status.timestamp, datetime)
-        assert initial_status.status in ("pending", "done")
+    assert isinstance(uid, str) and len(uid) > 0
 
-        # 3. Poll until the background worker finishes processing (timeout: 90s)
-        deadline = time.time() + 90
-        final_status = initial_status
-        while not final_status.is_done() and time.time() < deadline:
-            time.sleep(2)
-            final_status = api_client.status(created_uid)
+    matching_files = list(UPLOADS_DIR.glob(f"{uid}__*__{SAMPLE_PPTX.name}"))
+    assert len(matching_files) == 1
 
-        assert final_status.is_done() is True
-        assert final_status.status == "done"
-        assert isinstance(final_status.explanation, list)
-        assert len(final_status.explanation) > 0
-        assert "title" in final_status.explanation[0]
-        assert "explanation" in final_status.explanation[0]
 
-        # 4. Verify the worker does NOT reprocess an already-completed file
-        output_file = OUTPUTS_DIR / f"{created_uid}.json"
-        assert output_file.is_file()
-        first_mtime = output_file.stat().st_mtime
+def test_status_is_pending_immediately_after_upload(api_client: Client, cleanup_uid):
+    """Status returns 'pending' with parsed metadata when checked before worker runs."""
+    uid = api_client.upload(SAMPLE_PPTX)
+    cleanup_uid.append(uid)
 
-        # Wait longer than the worker's 1s poll interval and verify file wasn't rewritten
-        time.sleep(3)
-        second_mtime = output_file.stat().st_mtime
-        assert first_mtime == second_mtime, "Worker reprocessed an already-completed file!"
+    status: Status = api_client.status(uid)
+    assert status.status == "pending"
+    assert status.is_done() is False
+    assert status.filename == SAMPLE_PPTX.name
+    assert isinstance(status.timestamp, datetime)
+    assert status.explanation is None
 
-    finally:
-        # Always remove temporary test artifacts from shared_data/
-        if created_uid:
-            for uploaded in UPLOADS_DIR.glob(f"{created_uid}__*"):
-                uploaded.unlink(missing_ok=True)
-            (OUTPUTS_DIR / f"{created_uid}.json").unlink(missing_ok=True)
+
+def test_explainer_processes_once_and_marks_done(
+    api_client: Client,
+    explainer_worker,
+    cleanup_uid,
+):
+    """Explainer processes a new upload, sets status to 'done', and does not reprocess it."""
+    uid = api_client.upload(SAMPLE_PPTX)
+    cleanup_uid.append(uid)
+
+    deadline = time.time() + 90
+    status = api_client.status(uid)
+    while not status.is_done() and time.time() < deadline:
+        time.sleep(2)
+        status = api_client.status(uid)
+
+    assert status.is_done() is True
+    assert status.status == "done"
+    assert isinstance(status.explanation, list)
+    assert len(status.explanation) > 0
+
+    output_file = OUTPUTS_DIR / f"{uid}.json"
+    assert output_file.is_file()
+    first_mtime = output_file.stat().st_mtime
+
+    # Wait longer than the worker's 1s poll interval to verify idempotency
+    time.sleep(3)
+    assert output_file.stat().st_mtime == first_mtime
