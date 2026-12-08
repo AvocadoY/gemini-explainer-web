@@ -14,9 +14,11 @@ dist/
 .env
 
 # Runtime data & logs
-shared_data/
+shared_data/uploads/*
+!shared_data/uploads/.gitkeep
+shared_data/outputs/*
+!shared_data/outputs/.gitkeep
 logs/
-*.json
 
 # IDE / OS specific
 .vscode/
