@@ -1,0 +1,19 @@
+# Virtual Environment
+venv/
+.venv/
+
+# Python cache & build files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment variables / API keys
+.env
+
+# Generated output files
+*.json
+
+# IDE / OS specific
+.vscode/
+.idea/
+.DS_Store
