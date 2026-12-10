@@ -24,3 +24,8 @@ logs/
 .vscode/
 .idea/
 .DS_Store
+
+# Ignore SQLite database files inside db/ while tracking Python source files
+db/*.db
+db/*.sqlite
+db/*.sqlite3
