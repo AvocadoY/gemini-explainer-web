@@ -1,26 +1,33 @@
 import json
 import logging
+import sys
 import uuid
 from datetime import datetime, timezone
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 
-from flask import Flask, jsonify, request
+from email_validator import EmailNotValidError, validate_email
+from flask import Flask, Response, jsonify, request
+from sqlalchemy import select
 from werkzeug.utils import secure_filename
 
 # Resolve shared directories relative to this file so the app runs from any working directory
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from db import Base, SessionLocal, Upload, UploadStatus, User, engine
+
 UPLOADS_DIR = PROJECT_ROOT / "shared_data" / "uploads"
 OUTPUTS_DIR = PROJECT_ROOT / "shared_data" / "outputs"
 LOGS_DIR = PROJECT_ROOT / "logs" / "web_api"
 
-DELIMITER = "__"
-
 app = Flask(__name__)
 
-# Ensure required shared folders exist at startup
+# Ensure required shared folders and database tables exist at startup
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+Base.metadata.create_all(bind=engine)
 
 
 def setup_logging() -> logging.Logger:
@@ -66,18 +73,60 @@ def setup_logging() -> logging.Logger:
 logger = setup_logging()
 
 
-@app.route("/upload", methods=["POST"])
-def upload_file():
-    """Handle POST requests to upload a presentation file.
+def _validate_and_normalize_email(raw_email: str) -> str:
+    """Validate an email address format and normalize it for consistent DB storage.
 
-    Validates the attached .pptx file, generates a unique identifier (UID) and
-    UTC timestamp, saves the file in the shared uploads directory using the
-    format '<uid>__<timestamp>__<original_filename>', and returns the UID.
+    Strips leading/trailing whitespace, checks structural validity using the
+    `email_validator` library (without performing live DNS/MX deliverability
+    checks), and converts the normalized address to lowercase so lookups are
+    case-insensitive.
+
+    Args:
+        raw_email: The raw email string received from the HTTP request.
 
     Returns:
-        A JSON response containing the generated 'uid' (201 Created),
-        or an error message (400 Bad Request) if validation fails.
+        The validated, trimmed, lowercase email address string (e.g.,
+        'user@example.com').
+
+    Raises:
+        EmailNotValidError: If `raw_email` is malformed or fails syntax validation.
     """
+    info = validate_email(raw_email.strip(), check_deliverability=False)
+    return info.normalized.lower()
+
+
+def _format_dt(dt: datetime | None) -> str | None:
+    """Format a datetime object as an ISO-8601 UTC string.
+
+    Args:
+        dt: A timezone-aware or naive datetime object (assumed UTC if naive),
+            or None if the timestamp has not been set yet.
+
+    Returns:
+        An ISO-8601 formatted timestamp string in UTC, or None if `dt` is None.
+    """
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+@app.route("/upload", methods=["POST"])
+def upload_file() -> tuple[Response, int]:
+    """Handle POST requests to upload a presentation file.
+
+    Validates the attached .pptx file and optional user email address, creates
+    or retrieves the corresponding User record, persists a new Upload record
+    in the database with status 'pending', and saves the physical file using
+    only its generated UID (`<uid>.pptx`).
+
+    Returns:
+        A tuple of (Flask JSON Response, HTTP status code):
+        - 201 Created with `{"uid": "<uuid>"}` on success.
+        - 400 Bad Request with `{"error": "<reason>"}` if validation fails.
+    """
+    # 1. Validate that a .pptx file was attached
     if "file" not in request.files:
         logger.warning("Upload rejected: missing 'file' field in request.")
         return jsonify({"error": "No file part in the request"}), 400
@@ -93,88 +142,195 @@ def upload_file():
         logger.warning("Upload rejected: unsupported file type '%s'.", original_filename)
         return jsonify({"error": "Only .pptx files are supported"}), 400
 
-    # Use a Windows-safe timestamp format (no colons) paired with a unique UUID
-    uid = str(uuid.uuid4())
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    stored_filename = f"{uid}{DELIMITER}{timestamp}{DELIMITER}{original_filename}"
-    destination = UPLOADS_DIR / stored_filename
+    # 2. Validate optional email (if omitted, upload proceeds as anonymous)
+    raw_email = request.form.get("email")
+    normalized_email: str | None = None
+    if raw_email and raw_email.strip():
+        try:
+            normalized_email = _validate_and_normalize_email(raw_email)
+        except EmailNotValidError as exc:
+            logger.warning("Upload rejected: invalid email '%s' (%s)", raw_email, exc)
+            return jsonify({"error": f"Invalid email address: {exc}"}), 400
 
-    uploaded_file.save(destination)
-    logger.info("Uploaded file '%s' assigned UID=%s", original_filename, uid)
+    # 3. Persist User (if email provided) and Upload record in the DB
+    with SessionLocal() as session:
+        user: User | None = None
+        if normalized_email:
+            user = session.scalar(select(User).where(User.email == normalized_email))
+            if user is None:
+                user = User(email=normalized_email)
+                session.add(user)
 
-    return jsonify({"uid": uid}), 201
+        upload_uid = uuid.uuid4()
+        upload = Upload(
+            uid=upload_uid,
+            filename=original_filename,
+            status=UploadStatus.PENDING.value,
+            user=user,
+        )
+        uploaded_file.save(upload.upload_path)
+        session.add(upload)
+        session.commit()
+        uid_str = str(upload.uid)
+
+    logger.info(
+        "Uploaded file '%s' assigned UID=%s (user=%s)",
+        original_filename,
+        uid_str,
+        normalized_email or "anonymous",
+    )
+    return jsonify({"uid": uid_str}), 201
 
 
+@app.route("/status", methods=["GET"])
 @app.route("/status/<uid>", methods=["GET"])
-def get_status(uid: str):
-    """Retrieve the processing status and explanation for a given upload UID.
+def get_status(uid: str | None = None) -> tuple[Response, int]:
+    """Retrieve the processing status and explanation for an upload.
 
-    Checks the uploads and outputs directories to determine whether the file
-    does not exist ('not found'), is still awaiting processing ('pending'),
-    or has been processed ('done').
+    Supports lookup either by 'uid' (provided as a URL path segment or query
+    parameter) or by the combination of 'email' and 'filename' query parameters
+    (returning the most recent matching upload for that user).
 
     Args:
-        uid: The unique identifier returned when the file was uploaded.
+        uid: Optional unique identifier passed via the `/status/<uid>` route.
 
     Returns:
-        A JSON response containing 'status', 'filename', 'timestamp', and
-        'explanation' (with HTTP 200 if found, or 404 if not found).
+        A tuple of (Flask JSON Response, HTTP status code):
+        - 200 OK with upload metadata (`uid`, `status`, `filename`, `timestamp`,
+          `finish_time`, `error_message`, and `explanation`).
+        - 400 Bad Request if required query parameters are missing or invalid.
+        - 404 Not Found if no matching upload record exists.
     """
-    # Strip any directory components to guard against path traversal
-    safe_uid = Path(uid).name
-    matching_uploads = list(UPLOADS_DIR.glob(f"{safe_uid}{DELIMITER}*"))
+    query_uid = uid or request.args.get("uid")
+    query_email = request.args.get("email")
+    query_filename = request.args.get("filename")
 
-    if not matching_uploads:
-        logger.info("Status check for unknown UID=%s -> 404", safe_uid)
+    with SessionLocal() as session:
+        upload: Upload | None = None
+
+        if query_uid:
+            try:
+                parsed_uid = uuid.UUID(query_uid.strip())
+            except ValueError:
+                logger.info("Status check for malformed UID=%s -> 404", query_uid)
+                return (
+                    jsonify(
+                        {
+                            "status": "not found",
+                            "filename": None,
+                            "timestamp": None,
+                            "explanation": None,
+                        }
+                    ),
+                    404,
+                )
+
+            upload = session.scalar(select(Upload).where(Upload.uid == parsed_uid))
+
+        elif query_email and query_filename:
+            try:
+                normalized_email = _validate_and_normalize_email(query_email)
+            except EmailNotValidError as exc:
+                return jsonify({"error": f"Invalid email address: {exc}"}), 400
+
+            safe_filename = secure_filename(query_filename)
+            stmt = (
+                select(Upload)
+                .join(User)
+                .where(User.email == normalized_email, Upload.filename == safe_filename)
+                .order_by(Upload.upload_time.desc(), Upload.id.desc())
+            )
+            upload = session.scalar(stmt)
+
+        else:
+            return (
+                jsonify({"error": "Provide either 'uid' or both 'email' and 'filename'"}),
+                400,
+            )
+
+        if upload is None:
+            logger.info("Status check found no matching upload -> 404")
+            return (
+                jsonify(
+                    {
+                        "status": "not found",
+                        "filename": None,
+                        "timestamp": None,
+                        "explanation": None,
+                    }
+                ),
+                404,
+            )
+
+        explanation_data = None
+        if upload.is_done and upload.output_path.exists():
+            with upload.output_path.open("r", encoding="utf-8") as f:
+                explanation_data = json.load(f)
+
+        logger.info("Status check for UID=%s -> %s", upload.uid, upload.status)
         return (
             jsonify(
                 {
-                    "status": "not found",
-                    "filename": None,
-                    "timestamp": None,
-                    "explanation": None,
+                    "uid": str(upload.uid),
+                    "status": upload.status,
+                    "filename": upload.filename,
+                    "timestamp": _format_dt(upload.upload_time),
+                    "finish_time": _format_dt(upload.finish_time),
+                    "error_message": upload.error_message,
+                    "explanation": explanation_data,
                 }
             ),
-            404,
+            200,
         )
 
-    # Extract original metadata from '<uid>__<timestamp>__<original_filename>'
-    upload_path = matching_uploads[0]
-    parts = upload_path.name.split(DELIMITER, maxsplit=2)
-    if len(parts) != 3:
-        logger.error("Malformed upload filename encountered: %s", upload_path.name)
-        return jsonify({"error": "Corrupted upload metadata"}), 500
 
-    _, raw_timestamp, original_filename = parts
-    iso_timestamp = datetime.strptime(raw_timestamp, "%Y%m%dT%H%M%SZ").replace(
-        tzinfo=timezone.utc
-    ).isoformat()
+@app.route("/history", methods=["GET"])
+def get_history() -> tuple[Response, int]:
+    """Retrieve all past uploads associated with a given user email address.
 
-    # Check if the Explainer worker has generated the output JSON yet
-    output_path = OUTPUTS_DIR / f"{safe_uid}.json"
-    if output_path.exists():
-        with output_path.open("r", encoding="utf-8") as f:
-            explanation_data = json.load(f)
+    Reads the required `email` query parameter, validates and normalizes it,
+    and returns all matching Upload records ordered from newest to oldest.
 
-        logger.info("Status check for UID=%s -> done", safe_uid)
-        return jsonify(
+    Returns:
+        A tuple of (Flask JSON Response, HTTP status code):
+        - 200 OK with `{"email": "<email>", "uploads": [...]}` on success.
+        - 400 Bad Request if `email` is missing or malformed.
+        - 404 Not Found if no user exists with the given email address.
+    """
+    raw_email = request.args.get("email")
+    if not raw_email or not raw_email.strip():
+        return jsonify({"error": "Missing required 'email' query parameter"}), 400
+
+    try:
+        normalized_email = _validate_and_normalize_email(raw_email)
+    except EmailNotValidError as exc:
+        return jsonify({"error": f"Invalid email address: {exc}"}), 400
+
+    with SessionLocal() as session:
+        user = session.scalar(select(User).where(User.email == normalized_email))
+        if user is None:
+            return jsonify({"error": "User not found"}), 404
+
+        uploads = session.scalars(
+            select(Upload)
+            .where(Upload.user_id == user.id)
+            .order_by(Upload.upload_time.desc(), Upload.id.desc())
+        ).all()
+
+        history_items = [
             {
-                "status": "done",
-                "filename": original_filename,
-                "timestamp": iso_timestamp,
-                "explanation": explanation_data,
+                "uid": str(item.uid),
+                "filename": item.filename,
+                "upload_time": _format_dt(item.upload_time),
+                "finish_time": _format_dt(item.finish_time),
+                "status": item.status,
+                "error_message": item.error_message,
             }
-        ), 200
+            for item in uploads
+        ]
 
-    logger.info("Status check for UID=%s -> pending", safe_uid)
-    return jsonify(
-        {
-            "status": "pending",
-            "filename": original_filename,
-            "timestamp": iso_timestamp,
-            "explanation": None,
-        }
-    ), 200
+    logger.info("History check for user '%s' returned %d items", normalized_email, len(history_items))
+    return jsonify(history_items), 200
 
 
 if __name__ == "__main__":
