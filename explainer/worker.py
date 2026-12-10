@@ -23,7 +23,6 @@ except ImportError:
     from pptx_parser import extract_slides_text
 
 # Shared paths resolved relative to project root (works from any working directory)
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 UPLOADS_DIR = PROJECT_ROOT / "shared_data" / "uploads"
 OUTPUTS_DIR = PROJECT_ROOT / "shared_data" / "outputs"
 LOGS_DIR = PROJECT_ROOT / "logs" / "explainer"
