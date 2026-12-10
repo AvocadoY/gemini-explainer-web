@@ -1,6 +1,7 @@
 import json
 import logging
 import sys
+import os
 import uuid
 from datetime import datetime, timezone
 from logging.handlers import TimedRotatingFileHandler
@@ -73,13 +74,15 @@ def setup_logging() -> logging.Logger:
 logger = setup_logging()
 
 
+CHECK_EMAIL_DELIVERABILITY = os.getenv("CHECK_EMAIL_DELIVERABILITY", "false").lower() == "true"
+
 def _validate_and_normalize_email(raw_email: str) -> str:
     """Validate an email address format and normalize it for consistent DB storage.
 
-    Strips leading/trailing whitespace, checks structural validity using the
-    `email_validator` library (without performing live DNS/MX deliverability
-    checks), and converts the normalized address to lowercase so lookups are
-    case-insensitive.
+    Strips leading/trailing whitespace, validates the address using the
+    `email_validator` library (performing live DNS/MX deliverability checks only
+    when `CHECK_EMAIL_DELIVERABILITY` is enabled), and converts the normalized
+    address to lowercase so lookups are case-insensitive.
 
     Args:
         raw_email: The raw email string received from the HTTP request.
@@ -89,9 +92,9 @@ def _validate_and_normalize_email(raw_email: str) -> str:
         'user@example.com').
 
     Raises:
-        EmailNotValidError: If `raw_email` is malformed or fails syntax validation.
+        EmailNotValidError: If `raw_email` is malformed or fails validation.
     """
-    info = validate_email(raw_email.strip(), check_deliverability=False)
+    info = validate_email(raw_email.strip(), check_deliverability=CHECK_EMAIL_DELIVERABILITY)
     return info.normalized.lower()
 
 
@@ -293,7 +296,7 @@ def get_history() -> tuple[Response, int]:
 
     Returns:
         A tuple of (Flask JSON Response, HTTP status code):
-        - 200 OK with `{"email": "<email>", "uploads": [...]}` on success.
+        - 200 OK with a JSON list of upload summary objects [...]
         - 400 Bad Request if `email` is missing or malformed.
         - 404 Not Found if no user exists with the given email address.
     """
