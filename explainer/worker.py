@@ -1,9 +1,19 @@
 import asyncio
 import json
 import logging
+import sys
 import time
+from datetime import datetime, timezone
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
+
+from sqlalchemy import select
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from db import Base, SessionLocal, Upload, UploadStatus, engine
 
 try:
     from explainer.gemini_client import explain_all_slides
@@ -18,7 +28,6 @@ UPLOADS_DIR = PROJECT_ROOT / "shared_data" / "uploads"
 OUTPUTS_DIR = PROJECT_ROOT / "shared_data" / "outputs"
 LOGS_DIR = PROJECT_ROOT / "logs" / "explainer"
 
-DELIMITER = "__"
 POLL_INTERVAL_SECONDS = 10
 
 
@@ -62,92 +71,108 @@ def setup_logging() -> logging.Logger:
     return logging.getLogger("explainer_worker")
 
 
-def extract_uid_from_filename(filename: str) -> str | None:
-    """Extract the UID prefix from a stored upload filename.
+def process_single_upload(upload_id: int, logger: logging.Logger) -> None:
+    """Process a single pending Upload record from the database.
 
-    Expects filenames following the '<uid>__<timestamp>__<original_filename>' contract.
-
-    Args:
-        filename: The basename of a file inside the uploads directory.
-
-    Returns:
-        The extracted UID string if the format is valid, or None otherwise.
-    """
-    parts = filename.split(DELIMITER, maxsplit=2)
-    if len(parts) != 3 or not parts[0]:
-        return None
-    return parts[0]
-
-
-def process_single_file(upload_path: Path, logger: logging.Logger) -> None:
-    """Parse a single presentation, generate Gemini explanations, and save output JSON.
-
-    Skips files that do not match the expected naming convention or already have
-    a corresponding output JSON file. Errors during parsing or API calls are
-    logged without crashing the worker process.
+    Transitions the upload status from 'pending' to 'processing', extracts slide
+    text from the corresponding `<uid>.pptx` file, generates explanations via
+    Gemini, writes the output JSON atomically to `<uid>.json`, and updates the
+    database record with final status ('done' or 'failed'), `finish_time`, and
+    `error_message` (if any).
 
     Args:
-        upload_path: Full path to the uploaded .pptx file to process.
+        upload_id: Primary key ID of the `Upload` row to process.
         logger: Logger instance used to record progress and errors.
     """
-    uid = extract_uid_from_filename(upload_path.name)
-    if not uid:
-        logger.warning("Skipping unrecognized file format in uploads: %s", upload_path.name)
-        return
+    with SessionLocal() as session:
+        upload = session.get(Upload, upload_id)
+        if upload is None or upload.status != UploadStatus.PENDING.value:
+            return
 
-    output_path = OUTPUTS_DIR / f"{uid}.json"
-    if output_path.exists():
-        return
+        uid_str = str(upload.uid)
+        upload_path = upload.upload_path
+        output_path = upload.output_path
 
-    logger.info("Starting processing | UID=%s | file='%s'", uid, upload_path.name)
-    start_time = time.perf_counter()
+        # Mark task as actively processing so status queries reflect live progress
+        upload.status = UploadStatus.PROCESSING.value
+        session.commit()
 
-    try:
-        # Extract cleaned slide text and query Gemini asynchronously
-        slides = extract_slides_text(str(upload_path))
-        explanations = asyncio.run(explain_all_slides(slides))
-
-        # Write atomically via a temporary file so Flask never reads a half-written JSON
-        temp_output = OUTPUTS_DIR / f"{uid}.json.tmp"
-        with temp_output.open("w", encoding="utf-8") as f:
-            json.dump(explanations, f, indent=2, ensure_ascii=False)
-        temp_output.replace(output_path)
-
-        elapsed = time.perf_counter() - start_time
         logger.info(
-            "Finished processing | UID=%s | slides=%d | duration=%.2fs",
-            uid,
-            len(explanations),
-            elapsed,
+            "Starting processing | UID=%s | original_filename='%s'",
+            uid_str,
+            upload.filename,
         )
-    except Exception as exc:
-        logger.error("Failed processing | UID=%s | error=%s", uid, exc, exc_info=True)
+        start_time = time.perf_counter()
+
+        try:
+            if not upload_path.exists():
+                raise FileNotFoundError(f"Uploaded file not found on disk: {upload_path}")
+
+            # Extract cleaned slide text and query Gemini asynchronously
+            slides = extract_slides_text(str(upload_path))
+            explanations = asyncio.run(explain_all_slides(slides))
+
+            # Write atomically via a temporary file so Flask never reads a half-written JSON
+            temp_output = OUTPUTS_DIR / f"{uid_str}.json.tmp"
+            with temp_output.open("w", encoding="utf-8") as f:
+                json.dump(explanations, f, indent=2, ensure_ascii=False)
+            temp_output.replace(output_path)
+
+            # Update DB record upon successful completion
+            upload.status = UploadStatus.DONE.value
+            upload.finish_time = datetime.now(timezone.utc)
+            upload.error_message = None
+            session.commit()
+
+            elapsed = time.perf_counter() - start_time
+            logger.info(
+                "Finished processing | UID=%s | slides=%d | duration=%.2fs",
+                uid_str,
+                len(explanations),
+                elapsed,
+            )
+
+        except Exception as exc:
+            # Record failure state and error details so the worker won't retry infinitely
+            upload.status = UploadStatus.FAILED.value
+            upload.finish_time = datetime.now(timezone.utc)
+            upload.error_message = str(exc)
+            session.commit()
+
+            logger.error("Failed processing | UID=%s | error=%s", uid_str, exc, exc_info=True)
 
 
 def run_worker(poll_interval: int = POLL_INTERVAL_SECONDS) -> None:
-    """Continuously poll the uploads directory and process new presentations.
+    """Continuously poll the database for pending uploads and process them in order.
 
-    Runs indefinitely, scanning for unprocessed .pptx files every `poll_interval`
-    seconds and delegating each new upload to `process_single_file`.
+    Ensures shared directories and database tables exist on startup, then runs
+    an infinite loop querying for `Upload` records with status 'pending'
+    (oldest first) and delegating each record to `process_single_upload`.
 
     Args:
-        poll_interval: Seconds to sleep between directory scans.
+        poll_interval: Number of seconds to sleep between database polling cycles.
     """
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    Base.metadata.create_all(bind=engine)
     logger = setup_logging()
 
-    logger.info("Explainer worker started. Watching: %s", UPLOADS_DIR)
+    logger.info("Explainer worker started. Polling database every %ds.", poll_interval)
 
     while True:
         try:
-            # Process uploads in deterministic sorted order, skipping already-completed UIDs
-            for file_path in sorted(UPLOADS_DIR.glob("*.pptx")):
-                uid = extract_uid_from_filename(file_path.name)
-                if uid and not (OUTPUTS_DIR / f"{uid}.json").exists():
-                    process_single_file(file_path, logger)
+            with SessionLocal() as session:
+                pending_ids = session.scalars(
+                    select(Upload.id)
+                    .where(Upload.status == UploadStatus.PENDING.value)
+                    .order_by(Upload.upload_time.asc(), Upload.id.asc())
+                ).all()
+
+            for upload_id in pending_ids:
+                process_single_upload(upload_id, logger)
+
         except Exception as exc:
-            logger.error("Unexpected error during scan loop: %s", exc, exc_info=True)
+            logger.error("Unexpected error during polling loop: %s", exc, exc_info=True)
 
         time.sleep(poll_interval)
 
